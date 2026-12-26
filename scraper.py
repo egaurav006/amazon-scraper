@@ -20,7 +20,7 @@ from urllib3.util.retry import Retry
 
 INPUT_FILE   = "asins.csv"
 OUTPUT_FILE  = "amazon_data.csv"
-FIELDS       = ["ASIN", "Product URL", "Title", "Price",
+FIELDS       = ["SKU", "ASIN", "Product URL", "Title", "Price",
                 "Seller", "Buy Box Active", "Quantity"]
 
 BASE_DELAY   = 1.2
@@ -49,7 +49,7 @@ EXTRACT_JS = r"""
         if (!el) return false;
         let p = el.closest('.a-price');
         if (!p) return false;
-        return (p.outerHTML || '').toLowerCase().includes('a-text-price');
+        return p.classList.contains('a-text-price');
     }
     function pickPrice() {
         const sels = [
@@ -91,7 +91,14 @@ EXTRACT_JS = r"""
 
     let qty = '1';
     let qp = document.querySelector('#selectQuantity .a-dropdown-prompt');
-    if (qp && /^\d+$/.test(txt(qp))) qty = txt(qp);
+    if (qp && /^\d+$/.test(txt(qp))) {
+        qty = txt(qp);
+    } else {
+        let opt = document.querySelector('select#quantity option[selected]');
+        if (opt && /^\d+$/.test((opt.value || '').trim())) {
+            qty = opt.value.trim();
+        }
+    }
 
     return { title, price, seller, buybox, qty };
 }
@@ -115,36 +122,58 @@ def extract_price(text):
 def looks_blocked(html):
     if not html:
         return False
-    h = html[:5000].lower()
-    return "captcha" in h or "robot check" in h or "automated access" in h
+    h = html.lower()
+    return (
+        "validatecaptcha" in h
+        or "enter the characters you see below" in h
+        or "captcha" in h
+        or "robot check" in h
+        or "automated access" in h
+    )
 
 
 def load_asins():
-    asins, seen = [], set()
+    items, seen = [], set()
     pattern = re.compile(r"^[A-Z0-9]{10}$")
     try:
         with open(INPUT_FILE, "r", encoding="utf-8-sig") as f:
             for row in csv.reader(f):
                 if not row:
                     continue
-                a = row[0].strip().upper()
-                if pattern.match(a) and a not in seen:
-                    seen.add(a)
-                    asins.append(a)
+                # Support both: "SKU,ASIN" (2 cols) and "ASIN" (1 col)
+                if len(row) >= 2:
+                    sku = row[0].strip()
+                    asin = row[1].strip().upper()
+                else:
+                    sku = ""
+                    asin = row[0].strip().upper()
+
+                if pattern.match(asin) and asin not in seen:
+                    seen.add(asin)
+                    items.append((sku, asin))
     except FileNotFoundError:
         print(f"❌ {INPUT_FILE} not found!")
         sys.exit(1)
-    return asins
+    return items
 
 
-def empty_result(asin):
+def empty_result(asin, sku=""):
     return {
+        "SKU": sku,
         "ASIN": asin,
         "Product URL": f"https://www.amazon.in/dp/{asin}?psc=1",
         "Title": "Not Found", "Price": "Not Found",
         "Seller": "Not Found", "Buy Box Active": "No",
         "Quantity": "1",
     }
+
+
+def sort_results(results):
+    results.sort(key=lambda r: (
+        r.get("SKU", "") == "",
+        r.get("SKU", "").lower(),
+        r.get("ASIN", ""),
+    ))
 
 
 # ══════════════════ REQUESTS SCRAPER ══════════════════
@@ -157,7 +186,7 @@ def create_session():
         "Accept": "text/html,application/xhtml+xml,"
                   "application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.7",
-        "Accept-Encoding": "gzip, deflate, br",
+        "Accept-Encoding": "gzip, deflate",
         "Upgrade-Insecure-Requests": "1",
         "Connection": "keep-alive",
         "Cache-Control": "max-age=0",
@@ -204,19 +233,30 @@ def _is_strike(el):
 
 
 def scrape_requests(asin, session):
+    """
+    Returns:
+      (result_dict, status)
+      status is "OK", "BLOCKED", or "MISSING"
+    """
     url = f"https://www.amazon.in/dp/{asin}?psc=1"
     try:
         session.headers["User-Agent"] = random.choice(USER_AGENTS)
         r = session.get(url, timeout=15)
+        if r.status_code == 404:
+            return None, "MISSING"
         if r.status_code != 200 or looks_blocked(r.text):
-            return None
+            return None, "BLOCKED"
 
         soup = BeautifulSoup(r.text, "html.parser")
 
         tag = soup.find(id="productTitle")
         title = tag.get_text(strip=True) if tag else "Not Found"
         if title == "Not Found":
-            return None
+            # Distinguish dead/unavailable listing from a soft block
+            page_text = r.text.lower()
+            if "page not found" in page_text or "we couldn't find that page" in page_text:
+                return None, "MISSING"
+            return None, "MISSING"
 
         price = "Not Found"
         for el in soup.select(
@@ -257,13 +297,15 @@ def scrape_requests(asin, session):
             if opt and opt.get("value", "").strip().isdigit():
                 qty = opt["value"].strip()
 
-        return {"ASIN": asin, "Product URL": url, "Title": title,
-                "Price": price, "Seller": seller,
-                "Buy Box Active": buybox, "Quantity": qty}
+        return {
+            "SKU": "", "ASIN": asin, "Product URL": url, "Title": title,
+            "Price": price, "Seller": seller,
+            "Buy Box Active": buybox, "Quantity": qty,
+        }, "OK"
 
     except Exception as e:
         print(f"\n  ⚠ REQ error {asin}: {e}")
-        return None
+        return None, "BLOCKED"
 
 
 # ══════════════════ PLAYWRIGHT SCRAPER ══════════════════
@@ -328,7 +370,7 @@ def scrape_playwright(asin):
             _page.wait_for_selector(
                 "#productTitle, .a-price .a-offscreen", timeout=10000
             )
-            if looks_blocked(_page.content()[:3000]):
+            if looks_blocked(_page.content()):
                 time.sleep(4)
                 continue
 
@@ -339,7 +381,7 @@ def scrape_playwright(asin):
                 continue
 
             return {
-                "ASIN": asin, "Product URL": url,
+                "SKU": "", "ASIN": asin, "Product URL": url,
                 "Title": data["title"],
                 "Price": data.get("price", "Not Found"),
                 "Seller": data.get("seller", "Not Found"),
@@ -378,12 +420,18 @@ def main():
     stats = {"REQ": 0, "PW": 0, "FAIL": 0}
     start = time.time()
 
+    # Open CSV early for incremental saving (protects against timeouts)
+    csv_file = open(OUTPUT_FILE, "w", newline="", encoding="utf-8-sig")
+    writer = csv.DictWriter(csv_file, fieldnames=FIELDS)
+    writer.writeheader()
+    csv_file.flush()
+
     try:
-        for i, asin in enumerate(asins, 1):
-            result = scrape_requests(asin, session)
+        for i, (sku, asin) in enumerate(asins, 1):
+            result, req_status = scrape_requests(asin, session)
             method = "REQ"
 
-            if not result:
+            if not result and req_status == "BLOCKED":
                 if not pw_started:
                     print("\n  🌐 Starting Playwright browser...")
                     pw_start()
@@ -404,10 +452,14 @@ def main():
                     pw_uses = 0
 
             if not result:
-                result = empty_result(asin)
+                result = empty_result(asin, sku)
                 method = "FAIL"
+            else:
+                result["SKU"] = sku
 
             results.append(result)
+            writer.writerow(result)
+            csv_file.flush()
             stats[method] += 1
 
             pct = int(100 * i / total)
@@ -435,7 +487,11 @@ def main():
     except Exception as e:
         print(f"\n\n❌ Error: {e}")
     finally:
-        print(f"\n\n💾 Writing {len(results)} results to {OUTPUT_FILE}...")
+        csv_file.close()
+
+        # Re-write sorted ascending by SKU (blanks last), ASIN as tie-breaker
+        sort_results(results)
+        print(f"\n\n💾 Saving {len(results)} sorted results to {OUTPUT_FILE}...")
         with open(OUTPUT_FILE, "w", newline="", encoding="utf-8-sig") as f:
             w = csv.DictWriter(f, fieldnames=FIELDS)
             w.writeheader()
