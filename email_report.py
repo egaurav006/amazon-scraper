@@ -52,7 +52,7 @@ def send_email():
     # ── Build email ──
     msg = MIMEMultipart()
     msg["From"] = email_addr
-    msg["To"] = email_addr
+    msg["To"] = "nimitagupta.bsr@gmail.com"
     msg["Subject"] = f"📊 Amazon Scraper Report — {today}"
 
     body = f"""Hi,
